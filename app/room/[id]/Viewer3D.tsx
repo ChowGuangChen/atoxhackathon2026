@@ -12,6 +12,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import Gestures from "./Gestures";
 import PhotoTo3D from "./PhotoTo3D";
+import { quickParse } from "@/lib/quick";
 import { applyVersions, captureBase, chain, cleanVersions, type Base, type Op, type Version } from "@/lib/commands";
 
 type Loaded = { model: THREE.Object3D; base: Base };
@@ -20,7 +21,8 @@ type Pen = { id: string; name: string } | null;
 const enc = (x: unknown) => new TextEncoder().encode(JSON.stringify(x));
 const dec = (b: Uint8Array) => JSON.parse(new TextDecoder().decode(b));
 
-export default function Viewer3D() {
+// ownCamera: no LiveKit video (Zoom mode), so hand gestures open the camera themselves.
+export default function Viewer3D({ ownCamera = false }: { ownCamera?: boolean }) {
   const room = useRoomContext();
   const me = room.localParticipant;
   const mountRef = useRef<HTMLDivElement>(null);
@@ -198,6 +200,12 @@ export default function Viewer3D() {
   // --- commands: voice or typed -> Gemini -> ops ---
   async function command(say: string) {
     if (!say.trim() || penRef.current?.id !== me.identity) return;
+    const quick = quickParse(say); // simple requests apply instantly, no AI round trip
+    if (quick) {
+      addVersion({ say, ...quick });
+      setText("");
+      return setStatus(quick.reply);
+    }
     setStatus(`“${say}” — thinking…`);
     const res = await fetch("/api/command", { method: "POST", body: JSON.stringify({ text: say }) });
     const data = await res.json().catch(() => ({ error: "Server error" }));
@@ -219,7 +227,12 @@ export default function Viewer3D() {
     if (!Rec) return setStatus("Voice needs Chrome or Edge. You can type instead.");
     const rec = new Rec();
     rec.lang = "en-MY";
-    rec.onresult = (e) => command(e.results[0][0].transcript);
+    rec.interimResults = true; // show words as they're heard, act on the final result
+    rec.onresult = (e) => {
+      const r = e.results[0];
+      if (r.isFinal) command(r[0].transcript);
+      else setStatus(`🎤 “${r[0].transcript}”`);
+    };
     rec.onerror = () => setStatus("Didn't catch that. Try again or type it.");
     rec.onend = () => setListening(false);
     setListening(true);
@@ -281,6 +294,7 @@ ${rows ? `<table><tr><th>Version</th><th>Who</th><th>Asked for</th><th>What chan
       {photoPanel && <PhotoTo3D hint={photoPanel.hint} onModel={upload} onClose={() => setPhotoPanel(null)} />}
       {gestures && (
         <Gestures
+          ownCamera={ownCamera}
           onPreview={setPreview}
           onCommit={(op, say) => {
             setPreview(null);
@@ -397,8 +411,9 @@ ${rows ? `<table><tr><th>Version</th><th>Who</th><th>Asked for</th><th>What chan
 
 type SpeechRec = {
   lang: string;
+  interimResults: boolean;
   start(): void;
-  onresult: (e: { results: { transcript: string }[][] }) => void;
+  onresult: (e: { results: ({ transcript: string }[] & { isFinal: boolean })[] }) => void;
   onerror: () => void;
   onend: () => void;
 };

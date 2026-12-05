@@ -45,16 +45,27 @@ export async function POST(req: NextRequest) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return NextResponse.json({ error: "GEMINI_API_KEY missing in .env.local" }, { status: 500 });
 
-  const model = process.env.GEMINI_MODEL || "gemini-3.6-flash";
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: PROMPT }] },
-      contents: [{ role: "user", parts: [{ text }] }],
-      generationConfig: { responseMimeType: "application/json", responseSchema: SCHEMA },
-    }),
-  });
+  // Fast model first (~1s with minimal thinking); if it's busy or rate-limited, try the next one.
+  const models = [process.env.GEMINI_MODEL, "gemini-3.1-flash-lite", "gemini-3.6-flash"].filter((m): m is string => !!m);
+  let res: Response | undefined;
+  for (const model of models) {
+    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: PROMPT }] },
+        contents: [{ role: "user", parts: [{ text }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: SCHEMA,
+          thinkingConfig: { thinkingLevel: "minimal" },
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => undefined);
+    if (res?.ok || (res && ![404, 429, 500, 503].includes(res.status))) break;
+  }
+  if (!res) return NextResponse.json({ error: "The AI didn't answer in time. Try again." }, { status: 504 });
   if (!res.ok) {
     console.error("Gemini error", res.status, await res.text());
     return NextResponse.json({ error: `Gemini error ${res.status}` }, { status: 502 });

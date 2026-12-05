@@ -11,7 +11,7 @@ type Lm = { x: number; y: number };
 type HandLandmarker = { detectForVideo(v: HTMLVideoElement, t: number): { landmarks: Lm[][] }; close(): void };
 const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
 
-type Props = { onPreview: (op: Op | null) => void; onCommit: (op: Op, say: string) => void; onStatus: (s: string) => void };
+type Props = { ownCamera: boolean; onPreview: (op: Op | null) => void; onCommit: (op: Op, say: string) => void; onStatus: (s: string) => void };
 
 /*
   Webcam hand control (only for whoever holds the pen):
@@ -21,7 +21,8 @@ type Props = { onPreview: (op: Op | null) => void; onCommit: (op: Op, say: strin
   - point with one finger and draw a curve from top to bottom -> bend the model along it
 */
 export default function Gestures(props: Props) {
-  const { cameraTrack } = useLocalParticipant();
+  const { cameraTrack, isCameraEnabled } = useLocalParticipant();
+  const { ownCamera } = props;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const cb = useRef(props);
@@ -57,8 +58,10 @@ export default function Gestures(props: Props) {
     }
 
     async function start() {
+      // Use the same camera as the video call; only Zoom mode (no call video here) opens its own.
+      const media = isCameraEnabled ? cameraTrack?.track?.mediaStreamTrack : undefined;
+      if (!ownCamera && !media) return cb.current.onStatus("Hand gestures paused: turn your camera on (bottom bar) to use them.");
       cb.current.onStatus("Starting hand tracking…");
-      const media = cameraTrack?.track?.mediaStreamTrack;
       if (media) video.srcObject = new MediaStream([media]);
       else video.srcObject = ownStream = await navigator.mediaDevices.getUserMedia({ video: true });
       await video.play();
@@ -137,7 +140,7 @@ export default function Gestures(props: Props) {
       ownStream?.getTracks().forEach((t) => t.stop());
       cb.current.onPreview(null);
     };
-  }, [cameraTrack]);
+  }, [cameraTrack, isCameraEnabled, ownCamera]);
 
   return (
     <>

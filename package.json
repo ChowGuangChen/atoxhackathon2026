@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "check": "node lib/commands.check.ts && node lib/gestures.check.ts"
+    "check": "node lib/commands.check.ts && node lib/gestures.check.ts && node lib/quick.check.ts"
   },
   "dependencies": {
     "@livekit/components-react": "^2.9.26",
