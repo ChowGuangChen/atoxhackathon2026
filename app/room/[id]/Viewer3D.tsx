@@ -8,6 +8,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import PhotoTo3D from "./PhotoTo3D";
 import { applyVersions, captureBase, cleanVersions, type Base, type Op, type Version } from "@/lib/commands";
 
 type Loaded = { model: THREE.Object3D; base: Base };
@@ -24,6 +25,7 @@ export default function Viewer3D() {
   const [status, setStatus] = useState("");
   const [text, setText] = useState("");
   const [listening, setListening] = useState(false);
+  const [photoPanel, setPhotoPanel] = useState<{ hint?: string } | null>(null);
 
   // --- three.js scene ---
   useEffect(() => {
@@ -154,7 +156,11 @@ export default function Viewer3D() {
     const res = await fetch("/api/command", { method: "POST", body: JSON.stringify({ text: say }) });
     const data = await res.json().catch(() => ({ error: "Server error" }));
     if (!res.ok) return setStatus(data.error);
-    if (data.regenerate) return setStatus(`Big change needs a new model: “${data.regenerate}”. (Photo-to-3D coming soon.)`);
+    // Big shape change: Hi3D has no text input, so ask for a photo/sketch of the wanted design.
+    if (data.regenerate) {
+      setStatus(`Big change, needs a new model: “${data.regenerate}”`);
+      return setPhotoPanel({ hint: data.regenerate });
+    }
     if (!data.ops.length) return setStatus(data.reply || "No change made.");
     update([...versionsRef.current, { say, ops: data.ops as Op[] }]);
     setText("");
@@ -188,12 +194,16 @@ export default function Viewer3D() {
   return (
     <div className="relative h-full w-full">
       <div ref={mountRef} className="absolute inset-0" />
+      {photoPanel && <PhotoTo3D hint={photoPanel.hint} onModel={upload} onClose={() => setPhotoPanel(null)} />}
 
       <div className="absolute inset-x-3 top-3 flex flex-wrap items-center gap-2">
         <label className={`${btn} cursor-pointer bg-amber-700 text-white hover:bg-amber-800`}>
           Upload 3D model
           <input type="file" accept=".glb,.gltf,.obj" className="sr-only" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
         </label>
+        <button className={`${btn} bg-amber-700 text-white hover:bg-amber-800`} onClick={() => setPhotoPanel({})}>
+          📷 Photos to 3D
+        </button>
         <button className={`${btn} bg-white/15 text-white`} disabled={!versions.length} onClick={() => update(versions.slice(0, -1))}>
           Undo
         </button>
