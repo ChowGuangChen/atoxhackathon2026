@@ -11,10 +11,11 @@ import {
 } from "@livekit/components-react";
 import { Track } from "livekit-client";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import Viewer3D from "./Viewer3D";
 
-export default function Meeting({ room, name, role }: { room: string; name: string; role: string }) {
+// zoomBar given = running inside a Zoom meeting: Zoom does the video/audio, we only show the shared 3D room.
+export default function Meeting({ room, name, role, zoomBar }: { room: string; name: string; role: string; zoomBar?: ReactNode }) {
   const router = useRouter();
   const [conn, setConn] = useState<{ token: string; url: string } | null>(null);
   const [error, setError] = useState("");
@@ -38,20 +39,29 @@ export default function Meeting({ room, name, role }: { room: string; name: stri
   }
 
   if (error) return <p className="m-auto p-6 text-lg text-red-700">{error}</p>;
-  if (!conn) return <p className="m-auto p-6 text-lg">Connectingâ€¦</p>;
+  if (!conn) return <p className="m-auto p-6 text-lg">Connecting…</p>;
 
   return (
     <LiveKitRoom
       token={conn.token}
       serverUrl={conn.url}
       connect
-      video
-      audio
-      onDisconnected={() => router.push("/")}
+      video={!zoomBar}
+      audio={!zoomBar}
+      onDisconnected={() => !zoomBar && router.push("/")}
       data-lk-theme="default"
       className="flex flex-col"
       style={{ height: "100dvh" }} // LiveKit CSS overrides Tailwind's h-screen
     >
+      {zoomBar ? (
+        <>
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2">{zoomBar}</header>
+          <section className="relative min-h-0 flex-1">
+            <Viewer3D />
+          </section>
+        </>
+      ) : (
+      <>
       <header className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
         <span className="text-lg font-semibold">
           Meeting <code className="rounded bg-white/10 px-2">{room}</code>
@@ -72,6 +82,8 @@ export default function Meeting({ room, name, role }: { room: string; name: stri
 
       <ControlBar variation="minimal" />
       <RoomAudioRenderer />
+      </>
+      )}
     </LiveKitRoom>
   );
 }
