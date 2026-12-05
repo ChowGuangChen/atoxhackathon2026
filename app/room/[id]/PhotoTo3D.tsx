@@ -16,14 +16,28 @@ export default function PhotoTo3D({ onModel, hint, onClose }: { onModel: (f: Fil
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<string[]>([]);
 
+  // Saved = models cached on this computer's disk (local dev) + tasks made in this browser (works on Vercel too).
   useEffect(() => {
-    fetch("/api/hi3d").then((r) => r.json()).then((d) => setSaved(d.saved ?? []), () => {});
+    const mine: string[] = JSON.parse(localStorage.getItem("hi3d-tasks") ?? "[]");
+    fetch("/api/hi3d")
+      .then((r) => r.json())
+      .then((d) => d.saved ?? [], () => [])
+      .then((disk: string[]) => setSaved([...new Set([...disk, ...mine])]));
   }, []);
 
-  async function loadSaved(id: string) {
-    const blob = await (await fetch(`/api/hi3d?file=${id}`)).blob();
+  async function loadBlob(id: string, url: string) {
+    // Hi3D's link may not allow direct browser download (CORS); then go through our server.
+    const res = await fetch(url).catch(() => null);
+    const blob = res?.ok ? await res.blob() : await (await fetch(`/api/hi3d?file=${id}`)).blob();
     onModel(new File([blob], `${id}.glb`));
     onClose();
+  }
+
+  async function loadSaved(id: string) {
+    setMsg("Loading saved model…");
+    const s = await (await fetch(`/api/hi3d?task=${id}`)).json().catch(() => ({}));
+    if (s.url) return loadBlob(id, s.url);
+    setMsg(s.error ?? "That model isn't ready or is no longer available.");
   }
 
   async function generate() {
@@ -35,13 +49,15 @@ export default function PhotoTo3D({ onModel, hint, onClose }: { onModel: (f: Fil
       const res = await fetch("/api/hi3d", { method: "POST", body });
       const { task, error } = await res.json();
       if (!res.ok) throw new Error(error);
+      const mine = JSON.parse(localStorage.getItem("hi3d-tasks") ?? "[]");
+      localStorage.setItem("hi3d-tasks", JSON.stringify([...mine, task]));
 
       for (;;) {
         await new Promise((r) => setTimeout(r, 5000));
         const s = await (await fetch(`/api/hi3d?task=${task}`)).json();
         if (s.error) throw new Error(s.error);
         if (s.state === "failed") throw new Error("Hi3D could not build this one (credits are refunded). Try clearer photos.");
-        if (s.file) return loadSaved(s.file);
+        if (s.url) return loadBlob(task, s.url);
         setMsg(STATES[s.state] ?? "Working…");
       }
     } catch (e) {

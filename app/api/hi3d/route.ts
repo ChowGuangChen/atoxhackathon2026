@@ -59,14 +59,31 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// GET ?task=ID -> { state, file? }   GET ?file=ID -> the GLB   GET (nothing) -> { saved: [ids] }
+// Vercel's disk is read-only, so there the browser loads the GLB from Hi3D's link instead.
+const CAN_CACHE = !process.env.VERCEL;
+const local = (id: string) => `/api/hi3d?file=${id}`;
+
+async function query(task: string) {
+  const res = await fetch(`${API}/query-task?task_id=${task}`, { headers: { Authorization: `Bearer ${await auth()}` } });
+  const data = await res.json().catch(() => ({}));
+  if (data.code !== 200) throw new Error(`Hi3D: ${data.msg ?? res.status}`);
+  return data.data as { state: string; url?: string };
+}
+
+// GET ?task=ID -> { state, url? } (url: cached copy, else Hi3D's 1-hour link)
+// GET ?file=ID -> the GLB (from cache, else streamed from Hi3D)   GET -> { saved: [ids on disk] }
 export async function GET(req: NextRequest) {
   const task = req.nextUrl.searchParams.get("task");
   const file = req.nextUrl.searchParams.get("file");
   try {
     if (okId(file)) {
-      const glb = await readFile(path.join(CACHE, `${file}.glb`));
-      return new NextResponse(glb, { headers: { "Content-Type": "model/gltf-binary" } });
+      const glb = await readFile(path.join(CACHE, `${file}.glb`)).catch(() => null);
+      if (glb) return new NextResponse(glb, { headers: { "Content-Type": "model/gltf-binary" } });
+      // shortcut: Vercel caps responses at 4.5 MB; only a fallback if the browser can't fetch Hi3D's link itself.
+      const { url } = await query(file);
+      const res = url ? await fetch(url) : null;
+      if (!res?.ok) return fail("Model link not available.");
+      return new NextResponse(res.body, { headers: { "Content-Type": "model/gltf-binary" } });
     }
     if (!okId(task)) {
       const saved = (await readdir(CACHE).catch(() => [])).filter((f) => f.endsWith(".glb")).map((f) => f.slice(0, -4));
@@ -74,20 +91,17 @@ export async function GET(req: NextRequest) {
     }
 
     const cached = path.join(CACHE, `${task}.glb`);
-    if (await readFile(cached).then(() => true, () => false)) return NextResponse.json({ state: "success", file: task });
+    if (await readFile(cached).then(() => true, () => false)) return NextResponse.json({ state: "success", url: local(task) });
 
-    const res = await fetch(`${API}/query-task?task_id=${task}`, { headers: { Authorization: `Bearer ${await auth()}` } });
-    const data = await res.json().catch(() => ({}));
-    if (data.code !== 200) return fail(`Hi3D: ${data.msg ?? res.status}`);
-    const { state, url } = data.data;
-    if (state === "failed") return NextResponse.json({ state }); // Hi3D refunds failed tasks
-    if (state !== "success") return NextResponse.json({ state });
+    const { state, url } = await query(task);
+    if (state !== "success" || !url) return NextResponse.json({ state }); // "failed" is refunded by Hi3D
+    if (!CAN_CACHE) return NextResponse.json({ state, url });
 
     const glb = await fetch(url);
     if (!glb.ok) return fail(`Download failed (${glb.status})`);
     await mkdir(CACHE, { recursive: true });
     await writeFile(cached, Buffer.from(await glb.arrayBuffer()));
-    return NextResponse.json({ state, file: task });
+    return NextResponse.json({ state, url: local(task) });
   } catch (e) {
     return fail(e);
   }
