@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import "@livekit/components-styles";
 import {
@@ -12,6 +12,7 @@ import {
 import { Track } from "livekit-client";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import Viewer3D from "./Viewer3D";
 
 export default function Meeting({ room, name, role }: { room: string; name: string; role: string }) {
   const router = useRouter();
@@ -37,7 +38,7 @@ export default function Meeting({ room, name, role }: { room: string; name: stri
   }
 
   if (error) return <p className="m-auto p-6 text-lg text-red-700">{error}</p>;
-  if (!conn) return <p className="m-auto p-6 text-lg">Connecting…</p>;
+  if (!conn) return <p className="m-auto p-6 text-lg">Connectingâ€¦</p>;
 
   return (
     <LiveKitRoom
@@ -48,7 +49,8 @@ export default function Meeting({ room, name, role }: { room: string; name: stri
       audio
       onDisconnected={() => router.push("/")}
       data-lk-theme="default"
-      className="flex h-screen flex-col"
+      className="flex flex-col"
+      style={{ height: "100dvh" }} // LiveKit CSS overrides Tailwind's h-screen
     >
       <header className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
         <span className="text-lg font-semibold">
@@ -60,11 +62,8 @@ export default function Meeting({ room, name, role }: { room: string; name: stri
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        {/* The shared 3D viewer goes here next */}
-        <section className="flex flex-1 items-center justify-center border-white/10 p-6 text-center text-xl text-white/60 md:border-r">
-          3D model area
-          <br />
-          (coming next)
+        <section className="relative min-h-64 flex-1 border-white/10 md:border-r">
+          <Stage />
         </section>
         <aside className="h-64 md:h-auto md:w-80">
           <Tiles />
@@ -83,5 +82,22 @@ function Tiles() {
     <GridLayout tracks={tracks} className="h-full">
       <ParticipantTile />
     </GridLayout>
+  );
+}
+
+// A shared screen takes the centre; otherwise the 3D viewer. Viewer stays mounted so a loaded model survives a share.
+function Stage() {
+  const screens = useTracks([Track.Source.ScreenShare]);
+  return (
+    <>
+      <div className={screens.length ? "hidden" : "h-full"}>
+        <Viewer3D />
+      </div>
+      {screens.length > 0 && (
+        <GridLayout tracks={screens} className="h-full">
+          <ParticipantTile />
+        </GridLayout>
+      )}
+    </>
   );
 }
