@@ -12,7 +12,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import Gestures from "./Gestures";
 import PhotoTo3D from "./PhotoTo3D";
-import { applyVersions, captureBase, cleanVersions, type Base, type Op, type Version } from "@/lib/commands";
+import { applyVersions, captureBase, chain, cleanVersions, type Base, type Op, type Version } from "@/lib/commands";
 
 type Loaded = { model: THREE.Object3D; base: Base };
 type Pen = { id: string; name: string } | null;
@@ -27,9 +27,11 @@ export default function Viewer3D() {
   const three = useRef<{ scene: THREE.Scene; controls: OrbitControls; renderer: THREE.WebGLRenderer; camera: THREE.Camera } | null>(null);
   const fileRef = useRef<File | null>(null); // set only on the person who uploaded; they resend to late joiners
   const versionsRef = useRef<Version[]>([]);
+  const atRef = useRef(-1);
   const penRef = useRef<Pen>(null);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [versions, setVersions] = useState<Version[]>([]);
+  const [at, setAt] = useState(-1); // which version everyone is looking at (-1 = original)
   const [preview, setPreview] = useState<Op | null>(null); // live gesture, not yet committed
   const [pen, setPenState] = useState<Pen>(null);
   const [status, setStatus] = useState("");
@@ -92,11 +94,13 @@ export default function Viewer3D() {
 
   useEffect(() => {
     versionsRef.current = versions;
+    atRef.current = at;
     if (!loaded) return;
-    const all = preview ? [...versions, { say: "", ops: [preview] }] : versions;
+    const shown = chain(versions, at);
+    const all = preview ? [...shown, { say: "", ops: [preview], parent: 0 }] : shown;
     const size = applyVersions(loaded.model, loaded.base, all);
     three.current!.controls.target.set(0, size.y / 2, 0);
-  }, [loaded, versions, preview]);
+  }, [loaded, versions, at, preview]);
 
   async function openFile(file: File) {
     setStatus("Loading model…");
@@ -120,7 +124,10 @@ export default function Viewer3D() {
   // --- room sync: edits + pen as small JSON messages, the model as a file stream ---
   const { send: sendEdits } = useDataChannel("edits", (msg) => {
     try {
-      setVersions(cleanVersions(dec(msg.payload)));
+      const d = dec(msg.payload);
+      const v = cleanVersions(d?.versions);
+      setVersions(v);
+      setAt(Number.isInteger(d?.at) && d.at >= -1 && d.at < v.length ? d.at : v.length - 1);
     } catch {}
   });
   const { send: sendPen } = useDataChannel("pen", (msg) => {
@@ -130,7 +137,8 @@ export default function Viewer3D() {
     } catch {}
   });
   // shortcut: whole list is resent each edit; fine below ~100 versions (data packet size limit).
-  const shareEdits = (v: Version[], to?: string[]) => sendEdits(enc(v), { reliable: true, destinationIdentities: to });
+  const shareEdits = (versions: Version[], at: number, to?: string[]) =>
+    sendEdits(enc({ versions, at }), { reliable: true, destinationIdentities: to });
 
   function setPen(p: Pen, broadcast = true) {
     penRef.current = p;
@@ -139,11 +147,18 @@ export default function Viewer3D() {
     if (broadcast) sendPen(enc(p), { reliable: true });
   }
 
-  function update(v: Version[]) {
+  function update(v: Version[], to: number) {
     setVersions(v);
-    shareEdits(v);
+    setAt(to);
+    shareEdits(v, to);
   }
-  const addVersion = (v: Omit<Version, "who">) => update([...versionsRef.current, { ...v, who: me.name || "Someone" }]);
+  // A new edit builds on whatever version is showing; later versions stay in the list.
+  const addVersion = (v: Omit<Version, "who" | "parent">) => {
+    const list = versionsRef.current;
+    update([...list, { ...v, who: me.name || "Someone", parent: atRef.current }], list.length);
+  };
+  const goTo = (i: number) => update(versionsRef.current, i);
+  const redoTo = versions.findLastIndex((v) => v.parent === at); // newest version made on the current one
 
   useEffect(() => {
     room.registerByteStreamHandler("model", async (reader) => {
@@ -156,7 +171,7 @@ export default function Viewer3D() {
       if (penRef.current?.id === me.identity) sendPen(enc(penRef.current), { reliable: true, destinationIdentities: [p.identity] });
       if (!fileRef.current) return;
       await me.sendFile(fileRef.current, { topic: "model", destinationIdentities: [p.identity] });
-      shareEdits(versionsRef.current, [p.identity]);
+      shareEdits(versionsRef.current, atRef.current, [p.identity]);
     };
     const onLeave = (p: { identity: string }) => {
       if (penRef.current?.id === p.identity) setPen(null, false); // pen holder left: pen is free
@@ -174,7 +189,7 @@ export default function Viewer3D() {
   async function upload(file: File) {
     fileRef.current = file;
     await openFile(file);
-    update([]);
+    update([], -1);
     setStatus("Sending model to the room…");
     await me.sendFile(file, { topic: "model" }).catch(() => {});
     setStatus("");
@@ -222,7 +237,7 @@ export default function Viewer3D() {
 
   async function exportAs(kind: "glb" | "obj" | "stl") {
     if (!loaded) return;
-    const name = `design-v${versions.length + 1}.${kind}`;
+    const name = `design-v${at + 2}.${kind}`;
     if (kind === "glb") download((await new GLTFExporter().parseAsync(loaded.model, { binary: true })) as ArrayBuffer, name, "model/gltf-binary");
     if (kind === "obj") download(new OBJExporter().parse(loaded.model), name, "text/plain");
     if (kind === "stl") download(new STLExporter().parse(loaded.model, { binary: true }).buffer as ArrayBuffer, name, "model/stl");
@@ -238,8 +253,8 @@ export default function Viewer3D() {
     const ratio = (a: number, b: number) => `×${(a / b).toFixed(2)}`;
     const esc = (s = "") => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
     const people = [me, ...room.remoteParticipants.values()].map((p) => esc(p.name || p.identity)).join(", ");
-    const rows = versions
-      .map((v, i) => `<tr><td>v${i + 2}</td><td>${esc(v.who)}</td><td>${esc(v.say)}</td><td>${esc(v.reply)}</td></tr>`)
+    const rows = chain(versions, at)
+      .map((v) => `<tr><td>v${versions.indexOf(v) + 2}</td><td>${esc(v.who)}</td><td>${esc(v.say)}</td><td>${esc(v.reply)}</td></tr>`)
       .join("");
     const w = window.open("", "_blank");
     if (!w) return setStatus("Allow pop-ups to open the summary.");
@@ -283,8 +298,11 @@ ${rows ? `<table><tr><th>Version</th><th>Who</th><th>Asked for</th><th>What chan
         <button className={`${btn} bg-amber-700 text-white hover:bg-amber-800`} onClick={() => setPhotoPanel({})}>
           📷 Photos to 3D
         </button>
-        <button className={ghost} disabled={!holding || !versions.length} onClick={() => update(versions.slice(0, -1))}>
+        <button className={ghost} disabled={!holding || at < 0} onClick={() => goTo(versions[at].parent)}>
           Undo
+        </button>
+        <button className={ghost} disabled={!holding || redoTo < 0} onClick={() => goTo(redoTo)}>
+          Redo
         </button>
         <details className="relative">
           <summary className={`${ghost} cursor-pointer list-none ${loaded ? "" : "pointer-events-none opacity-40"}`}>Export ▾</summary>
@@ -309,12 +327,12 @@ ${rows ? `<table><tr><th>Version</th><th>Who</th><th>Asked for</th><th>What chan
             {[{ say: "Original" } as Version, ...versions].map((v, i) => (
               <li key={i}>
                 <button
-                  className={`w-full rounded px-2 py-1 text-left enabled:hover:bg-white/10 ${i === versions.length ? "bg-amber-700/70" : ""}`}
+                  className={`w-full rounded px-2 py-1 text-left enabled:hover:bg-white/10 ${i - 1 === at ? "bg-amber-700/70" : ""}`}
                   disabled={!holding}
-                  onClick={() => update(versions.slice(0, i))}
-                  title={holding ? "Go back to this version" : "Take the pen to change versions"}
+                  onClick={() => goTo(i - 1)}
+                  title={holding ? "Show this version (later versions are kept)" : "Take the pen to change versions"}
                 >
-                  <b>v{i + 1}</b> {v.who && <span className="text-white/60">{v.who}:</span>} {v.say}
+                  <b>v{i + 1}</b> {i > 0 && v.parent !== i - 2 && <span className="text-white/60">(from v{v.parent + 2})</span>} {v.who && <span className="text-white/60">{v.who}:</span>} {v.say}
                   {v.reply && <span className="block text-xs text-amber-200">AI: {v.reply}</span>}
                 </button>
               </li>

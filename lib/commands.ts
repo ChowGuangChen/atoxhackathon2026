@@ -9,7 +9,8 @@ export type Op =
   | { action: "bend"; curve: number[] };
 
 // One version = one request (spoken, typed or gesture), who made it, and what the AI/gesture did.
-export type Version = { say: string; ops: Op[]; who?: string; reply?: string };
+// parent = index of the version this one was made on (-1 = original), so going back never deletes later versions.
+export type Version = { say: string; ops: Op[]; who?: string; reply?: string; parent: number };
 
 const clamp = (n: unknown, lo: number, hi: number, dflt: number) =>
   typeof n === "number" && Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
@@ -31,12 +32,20 @@ export function cleanOp(o: unknown): Op | null {
 
 export function cleanVersions(v: unknown): Version[] {
   if (!Array.isArray(v)) return [];
-  return v.slice(0, 100).map((x) => ({
+  return v.slice(0, 100).map((x, i) => ({
     say: String(x?.say ?? "").slice(0, 200),
     ops: (Array.isArray(x?.ops) ? x.ops : []).map(cleanOp).filter((o: Op | null): o is Op => !!o),
     who: x?.who ? String(x.who).slice(0, 60) : undefined,
     reply: x?.reply ? String(x.reply).slice(0, 300) : undefined,
+    parent: Number.isInteger(x?.parent) && x.parent >= -1 && x.parent < i ? x.parent : i - 1,
   }));
+}
+
+// The versions from the original up to `at` (-1 = original only), following parents.
+export function chain(versions: Version[], at: number): Version[] {
+  const out: Version[] = [];
+  for (let i = at; i >= 0 && i < versions.length; i = versions[i].parent) out.unshift(versions[i]);
+  return out;
 }
 
 type Shape = { geo: THREE.BufferGeometry; local: Float32Array; root: Float32Array; toLocal: THREE.Matrix4 };

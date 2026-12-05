@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import * as THREE from "three";
-import { applyVersions, captureBase, cleanVersions } from "./commands.ts";
+import { applyVersions, captureBase, chain, cleanVersions } from "./commands.ts";
 const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: "#ffffff" }));
 const g = new THREE.Group(); g.add(m);
 const base = captureBase(g);
@@ -27,3 +27,11 @@ applyVersions(g2, b2, []);
 m2.geometry.computeBoundingBox();
 assert.ok(Math.abs(m2.geometry.boundingBox!.max.x - 0.5) < 1e-6, "undo restores shape");
 console.log("bend self-check ok");
+
+// history: v0 -> v1, then back to v0 and a new edit v2 branches off v0; nothing is lost
+const h = cleanVersions([{ say: "a", ops: [] }, { say: "b", ops: [] }, { say: "c", ops: [], parent: 0 }, { say: "bad", ops: [], parent: 9 }]);
+assert.deepEqual(h.map((x) => x.parent), [-1, 0, 0, 2]); // bad parent falls back to previous
+assert.deepEqual(chain(h, 2).map((x) => x.say), ["a", "c"]);
+assert.deepEqual(chain(h, 1).map((x) => x.say), ["a", "b"]);
+assert.deepEqual(chain(h, -1), []);
+console.log("history self-check ok");
