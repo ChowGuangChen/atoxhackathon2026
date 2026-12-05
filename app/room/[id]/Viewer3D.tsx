@@ -6,26 +6,38 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
+import { OBJExporter } from "three/examples/jsm/exporters/OBJExporter.js";
+import { STLExporter } from "three/examples/jsm/exporters/STLExporter.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import Gestures from "./Gestures";
 import PhotoTo3D from "./PhotoTo3D";
 import { applyVersions, captureBase, cleanVersions, type Base, type Op, type Version } from "@/lib/commands";
 
 type Loaded = { model: THREE.Object3D; base: Base };
+type Pen = { id: string; name: string } | null;
+
+const enc = (x: unknown) => new TextEncoder().encode(JSON.stringify(x));
+const dec = (b: Uint8Array) => JSON.parse(new TextDecoder().decode(b));
 
 export default function Viewer3D() {
   const room = useRoomContext();
+  const me = room.localParticipant;
   const mountRef = useRef<HTMLDivElement>(null);
-  const sceneRef = useRef<THREE.Scene | null>(null);
-  const controlsRef = useRef<OrbitControls | null>(null);
+  const three = useRef<{ scene: THREE.Scene; controls: OrbitControls; renderer: THREE.WebGLRenderer; camera: THREE.Camera } | null>(null);
   const fileRef = useRef<File | null>(null); // set only on the person who uploaded; they resend to late joiners
   const versionsRef = useRef<Version[]>([]);
+  const penRef = useRef<Pen>(null);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [versions, setVersions] = useState<Version[]>([]);
+  const [preview, setPreview] = useState<Op | null>(null); // live gesture, not yet committed
+  const [pen, setPenState] = useState<Pen>(null);
   const [status, setStatus] = useState("");
   const [text, setText] = useState("");
   const [listening, setListening] = useState(false);
+  const [gestures, setGestures] = useState(false);
   const [photoPanel, setPhotoPanel] = useState<{ hint?: string } | null>(null);
+  const holding = pen?.id === me.identity;
 
   // --- three.js scene ---
   useEffect(() => {
@@ -60,8 +72,7 @@ export default function Viewer3D() {
       renderer.render(scene, camera);
     });
 
-    sceneRef.current = scene;
-    controlsRef.current = controls;
+    three.current = { scene, controls, renderer, camera };
     return () => {
       ro.disconnect();
       renderer.setAnimationLoop(null);
@@ -71,10 +82,10 @@ export default function Viewer3D() {
     };
   }, []);
 
-  // Swap the model in the scene, then replay all edits whenever either changes.
+  // Swap the model in the scene, then replay all edits (plus any live gesture) whenever they change.
   useEffect(() => {
     if (!loaded) return;
-    const scene = sceneRef.current!;
+    const scene = three.current!.scene;
     scene.add(loaded.model);
     return () => void scene.remove(loaded.model);
   }, [loaded]);
@@ -82,9 +93,10 @@ export default function Viewer3D() {
   useEffect(() => {
     versionsRef.current = versions;
     if (!loaded) return;
-    const size = applyVersions(loaded.model, loaded.base, versions);
-    controlsRef.current!.target.set(0, size.y / 2, 0);
-  }, [loaded, versions]);
+    const all = preview ? [...versions, { say: "", ops: [preview] }] : versions;
+    const size = applyVersions(loaded.model, loaded.base, all);
+    three.current!.controls.target.set(0, size.y / 2, 0);
+  }, [loaded, versions, preview]);
 
   async function openFile(file: File) {
     setStatus("Loading model…");
@@ -105,20 +117,33 @@ export default function Viewer3D() {
     }
   }
 
-  // --- room sync: edits as a small JSON list, the model as a file stream ---
-  const { send } = useDataChannel("edits", (msg) => {
+  // --- room sync: edits + pen as small JSON messages, the model as a file stream ---
+  const { send: sendEdits } = useDataChannel("edits", (msg) => {
     try {
-      setVersions(cleanVersions(JSON.parse(new TextDecoder().decode(msg.payload))));
+      setVersions(cleanVersions(dec(msg.payload)));
+    } catch {}
+  });
+  const { send: sendPen } = useDataChannel("pen", (msg) => {
+    try {
+      const p = dec(msg.payload);
+      setPen(p && typeof p.id === "string" ? { id: p.id, name: String(p.name).slice(0, 60) } : null, false);
     } catch {}
   });
   // shortcut: whole list is resent each edit; fine below ~100 versions (data packet size limit).
-  const share = (v: Version[], to?: string[]) =>
-    send(new TextEncoder().encode(JSON.stringify(v)), { reliable: true, destinationIdentities: to });
+  const shareEdits = (v: Version[], to?: string[]) => sendEdits(enc(v), { reliable: true, destinationIdentities: to });
+
+  function setPen(p: Pen, broadcast = true) {
+    penRef.current = p;
+    setPenState(p);
+    if (!p || p.id !== me.identity) setGestures(false);
+    if (broadcast) sendPen(enc(p), { reliable: true });
+  }
 
   function update(v: Version[]) {
     setVersions(v);
-    share(v);
+    shareEdits(v);
   }
+  const addVersion = (v: Omit<Version, "who">) => update([...versionsRef.current, { ...v, who: me.name || "Someone" }]);
 
   useEffect(() => {
     room.registerByteStreamHandler("model", async (reader) => {
@@ -126,16 +151,22 @@ export default function Viewer3D() {
       fileRef.current = null; // someone else's model now
       openFile(new File(chunks as BlobPart[], reader.info.name));
     });
-    // shortcut: only the uploader sends the model to late joiners; if they left, newcomers must re-upload.
+    // Catch up late joiners. shortcut: only the uploader resends the model; if they left, newcomers must re-upload.
     const onJoin = async (p: { identity: string }) => {
+      if (penRef.current?.id === me.identity) sendPen(enc(penRef.current), { reliable: true, destinationIdentities: [p.identity] });
       if (!fileRef.current) return;
-      await room.localParticipant.sendFile(fileRef.current, { topic: "model", destinationIdentities: [p.identity] });
-      share(versionsRef.current, [p.identity]);
+      await me.sendFile(fileRef.current, { topic: "model", destinationIdentities: [p.identity] });
+      shareEdits(versionsRef.current, [p.identity]);
+    };
+    const onLeave = (p: { identity: string }) => {
+      if (penRef.current?.id === p.identity) setPen(null, false); // pen holder left: pen is free
     };
     room.on(RoomEvent.ParticipantConnected, onJoin);
+    room.on(RoomEvent.ParticipantDisconnected, onLeave);
     return () => {
       room.unregisterByteStreamHandler("model");
       room.off(RoomEvent.ParticipantConnected, onJoin);
+      room.off(RoomEvent.ParticipantDisconnected, onLeave);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room]);
@@ -145,13 +176,13 @@ export default function Viewer3D() {
     await openFile(file);
     update([]);
     setStatus("Sending model to the room…");
-    await room.localParticipant.sendFile(file, { topic: "model" }).catch(() => {});
+    await me.sendFile(file, { topic: "model" }).catch(() => {});
     setStatus("");
   }
 
   // --- commands: voice or typed -> Gemini -> ops ---
   async function command(say: string) {
-    if (!say.trim()) return;
+    if (!say.trim() || penRef.current?.id !== me.identity) return;
     setStatus(`“${say}” — thinking…`);
     const res = await fetch("/api/command", { method: "POST", body: JSON.stringify({ text: say }) });
     const data = await res.json().catch(() => ({ error: "Server error" }));
@@ -162,7 +193,7 @@ export default function Viewer3D() {
       return setPhotoPanel({ hint: data.regenerate });
     }
     if (!data.ops.length) return setStatus(data.reply || "No change made.");
-    update([...versionsRef.current, { say, ops: data.ops as Op[] }]);
+    addVersion({ say, ops: data.ops as Op[], reply: data.reply });
     setText("");
     setStatus(data.reply);
   }
@@ -180,21 +211,69 @@ export default function Viewer3D() {
     rec.start();
   }
 
-  async function exportGlb() {
-    if (!loaded) return;
-    const glb = (await new GLTFExporter().parseAsync(loaded.model, { binary: true })) as ArrayBuffer;
+  // --- export ---
+  function download(data: BlobPart, name: string, type: string) {
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([glb], { type: "model/gltf-binary" }));
-    a.download = `design-v${versions.length + 1}.glb`;
+    a.href = URL.createObjectURL(new Blob([data], { type }));
+    a.download = name;
     a.click();
     URL.revokeObjectURL(a.href);
   }
 
+  async function exportAs(kind: "glb" | "obj" | "stl") {
+    if (!loaded) return;
+    const name = `design-v${versions.length + 1}.${kind}`;
+    if (kind === "glb") download((await new GLTFExporter().parseAsync(loaded.model, { binary: true })) as ArrayBuffer, name, "model/gltf-binary");
+    if (kind === "obj") download(new OBJExporter().parse(loaded.model), name, "text/plain");
+    if (kind === "stl") download(new STLExporter().parse(loaded.model, { binary: true }).buffer as ArrayBuffer, name, "model/stl");
+  }
+
+  function exportSummary() {
+    if (!loaded) return;
+    const { renderer, scene, camera } = three.current!;
+    renderer.render(scene, camera);
+    const shot = renderer.domElement.toDataURL("image/png");
+    const now = new THREE.Box3().setFromObject(loaded.model).getSize(new THREE.Vector3());
+    const was = loaded.base.box.getSize(new THREE.Vector3()).multiply(loaded.base.scale);
+    const ratio = (a: number, b: number) => `×${(a / b).toFixed(2)}`;
+    const esc = (s = "") => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+    const people = [me, ...room.remoteParticipants.values()].map((p) => esc(p.name || p.identity)).join(", ");
+    const rows = versions
+      .map((v, i) => `<tr><td>v${i + 2}</td><td>${esc(v.who)}</td><td>${esc(v.say)}</td><td>${esc(v.reply)}</td></tr>`)
+      .join("");
+    const w = window.open("", "_blank");
+    if (!w) return setStatus("Allow pop-ups to open the summary.");
+    w.document.write(`<!doctype html><title>Design summary</title>
+<style>body{font:16px/1.5 system-ui;max-width:800px;margin:2rem auto;padding:0 1rem;color:#1c1917}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #d6d3d1;padding:6px;text-align:left}
+img{width:100%;border-radius:8px}button{font-size:16px;padding:8px 16px}@media print{button{display:none}}</style>
+<h1>Design summary</h1>
+<p><b>Meeting:</b> ${esc(room.name)} · <b>Date:</b> ${new Date().toLocaleString()}<br><b>People:</b> ${people}</p>
+<img src="${shot}" alt="Final design">
+<h2>Size compared with the original</h2>
+<p>Height ${ratio(now.y, was.y)} · Width ${ratio(now.x, was.x)} · Depth ${ratio(now.z, was.z)}</p>
+<h2>Agreed changes</h2>
+${rows ? `<table><tr><th>Version</th><th>Who</th><th>Asked for</th><th>What changed</th></tr>${rows}</table>` : "<p>No changes from the original.</p>"}
+<p><button onclick="print()">Print or save as PDF</button></p>`);
+    w.document.close();
+  }
+
   const btn = "rounded-lg px-4 py-2 font-semibold disabled:opacity-40";
+  const ghost = `${btn} bg-white/15 text-white hover:bg-white/25`;
   return (
     <div className="relative h-full w-full">
       <div ref={mountRef} className="absolute inset-0" />
       {photoPanel && <PhotoTo3D hint={photoPanel.hint} onModel={upload} onClose={() => setPhotoPanel(null)} />}
+      {gestures && (
+        <Gestures
+          onPreview={setPreview}
+          onCommit={(op, say) => {
+            setPreview(null);
+            addVersion({ say, ops: [op], reply: "Hand gesture" });
+          }}
+          onStatus={setStatus}
+        />
+      )}
 
       <div className="absolute inset-x-3 top-3 flex flex-wrap items-center gap-2">
         <label className={`${btn} cursor-pointer bg-amber-700 text-white hover:bg-amber-800`}>
@@ -204,52 +283,89 @@ export default function Viewer3D() {
         <button className={`${btn} bg-amber-700 text-white hover:bg-amber-800`} onClick={() => setPhotoPanel({})}>
           📷 Photos to 3D
         </button>
-        <button className={`${btn} bg-white/15 text-white`} disabled={!versions.length} onClick={() => update(versions.slice(0, -1))}>
+        <button className={ghost} disabled={!holding || !versions.length} onClick={() => update(versions.slice(0, -1))}>
           Undo
         </button>
-        <button className={`${btn} bg-white/15 text-white`} disabled={!loaded} onClick={exportGlb}>
-          Download GLB
-        </button>
+        <details className="relative">
+          <summary className={`${ghost} cursor-pointer list-none ${loaded ? "" : "pointer-events-none opacity-40"}`}>Export ▾</summary>
+          <div className="absolute z-10 mt-1 flex w-56 flex-col rounded-lg bg-stone-800 p-1 text-white shadow-lg">
+            {(["glb", "obj", "stl"] as const).map((k) => (
+              <button key={k} className="rounded px-3 py-2 text-left hover:bg-white/10" onClick={() => exportAs(k)}>
+                3D file (.{k}){k === "stl" ? " for 3D printing" : ""}
+              </button>
+            ))}
+            <button className="rounded px-3 py-2 text-left hover:bg-white/10" onClick={exportSummary}>
+              One-page summary
+            </button>
+          </div>
+        </details>
         {status && <span className="rounded bg-black/70 px-3 py-1 text-white">{status}</span>}
       </div>
 
       {loaded && (
-        <ol className="absolute right-3 top-16 max-h-[50%] w-56 space-y-1 overflow-auto rounded-lg bg-black/60 p-2 text-sm text-white">
-          {[{ say: "Original" }, ...versions].map((v, i) => (
-            <li key={i}>
-              <button
-                className={`w-full rounded px-2 py-1 text-left hover:bg-white/10 ${i === versions.length ? "bg-amber-700/70" : ""}`}
-                onClick={() => update(versions.slice(0, i))}
-                title="Go back to this version"
-              >
-                v{i + 1}: {v.say}
-              </button>
-            </li>
-          ))}
-        </ol>
+        <div className="absolute right-3 top-16 flex max-h-[60%] w-64 flex-col rounded-lg bg-black/70 p-2 text-sm text-white">
+          <p className="px-2 pb-1 font-semibold">Design history</p>
+          <ol className="space-y-1 overflow-auto">
+            {[{ say: "Original" } as Version, ...versions].map((v, i) => (
+              <li key={i}>
+                <button
+                  className={`w-full rounded px-2 py-1 text-left enabled:hover:bg-white/10 ${i === versions.length ? "bg-amber-700/70" : ""}`}
+                  disabled={!holding}
+                  onClick={() => update(versions.slice(0, i))}
+                  title={holding ? "Go back to this version" : "Take the pen to change versions"}
+                >
+                  <b>v{i + 1}</b> {v.who && <span className="text-white/60">{v.who}:</span>} {v.say}
+                  {v.reply && <span className="block text-xs text-amber-200">AI: {v.reply}</span>}
+                </button>
+              </li>
+            ))}
+          </ol>
+        </div>
       )}
 
       {loaded ? (
-        <form
-          className="absolute inset-x-3 bottom-3 flex gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            command(text);
-          }}
-        >
-          <button type="button" onClick={listen} disabled={listening} className={`${btn} bg-amber-700 text-white`} aria-label="Speak a change">
-            {listening ? "Listening…" : "🎤 Speak"}
-          </button>
-          <input
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder='Or type, e.g. "make it walnut brown and a bit taller"'
-            className="min-w-0 flex-1 rounded-lg bg-black/60 px-3 text-white placeholder:text-white/50"
-          />
-          <button className={`${btn} bg-white/15 text-white`} disabled={!text.trim()}>
-            Send
-          </button>
-        </form>
+        <div className="absolute inset-x-3 bottom-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-white">
+            <span className="rounded bg-black/70 px-3 py-2">
+              ✒️ {holding ? "You have the pen" : pen ? `${pen.name} has the pen` : "Nobody has the pen"}
+            </span>
+            {holding ? (
+              <>
+                <button className={ghost} onClick={() => setPen(null)}>
+                  Give back pen
+                </button>
+                <button className={`${btn} ${gestures ? "bg-amber-700" : "bg-white/15"} text-white`} onClick={() => setGestures(!gestures)}>
+                  ✋ Hand gestures {gestures ? "on" : "off"}
+                </button>
+              </>
+            ) : (
+              <button className={`${btn} bg-amber-700 text-white`} onClick={() => setPen({ id: me.identity, name: me.name || "Someone" })}>
+                Take the pen
+              </button>
+            )}
+          </div>
+          <form
+            className="flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              command(text);
+            }}
+          >
+            <button type="button" onClick={listen} disabled={!holding || listening} className={`${btn} bg-amber-700 text-white`} aria-label="Speak a change">
+              {listening ? "Listening…" : "🎤 Speak"}
+            </button>
+            <input
+              value={text}
+              disabled={!holding}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={holding ? 'Or type, e.g. "make it walnut brown and a bit taller"' : "Take the pen to ask the AI for changes"}
+              className="min-w-0 flex-1 rounded-lg bg-black/60 px-3 text-white placeholder:text-white/50"
+            />
+            <button className={ghost} disabled={!holding || !text.trim()}>
+              Send
+            </button>
+          </form>
+        </div>
       ) : (
         !status && (
           <p className="pointer-events-none absolute inset-x-0 bottom-4 text-center text-white/60">

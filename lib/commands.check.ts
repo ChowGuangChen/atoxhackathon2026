@@ -15,3 +15,15 @@ size = applyVersions(g, base, []); // undo all
 assert.equal((m.material as THREE.MeshStandardMaterial).color.getHexString(), "ffffff");
 assert.ok(Math.abs(size.y - 1) < 1e-6);
 console.log("commands self-check ok");
+
+// bend: top shifts right by 0.5 * width, bottom stays
+const g2 = new THREE.Group(); const m2 = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1, 1, 4, 1), new THREE.MeshStandardMaterial()); g2.add(m2);
+const b2 = captureBase(g2);
+const bent = cleanVersions([{ say: "bend", ops: [{ action: "bend", curve: [0, 0.25, 0.5] }] }]);
+applyVersions(g2, b2, bent);
+m2.geometry.computeBoundingBox();
+assert.ok(Math.abs(m2.geometry.boundingBox!.max.x - 1) < 1e-6, "top moved right by half width");
+applyVersions(g2, b2, []);
+m2.geometry.computeBoundingBox();
+assert.ok(Math.abs(m2.geometry.boundingBox!.max.x - 0.5) < 1e-6, "undo restores shape");
+console.log("bend self-check ok");
